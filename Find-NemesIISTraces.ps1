@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  NemesIIS（CVE-2026-142748）入侵跡象檢查（唯讀）。
+  NemesIIS（CVE-2026-142748）入侵跡象檢查，另含 CVE-2026-105519（IIS 路徑等價）的修補與跡象（唯讀）。
 
 .DESCRIPTION
   在一台 IIS 主機上，用「以系統管理員身分執行」的 64 位元 Windows PowerShell 5.1 執行。
@@ -10,9 +10,11 @@
   會連線到那台主機。服務、全域模組、web.config 的 tempDirectory 在網路路徑上的，不去讀（列黃或寫進缺口）。
 
   檢查項目：
-    1. 修補狀態：System.Web.dll 版本、上次開機、待重開機、更新安裝時間、w3wp 是否在更新後才啟動
-    2. IIS 站台、應用程式集區、log 位置、全域模組、web.config
-    3. IIS W3C log：攻擊請求的特徵
+    1. 修補狀態：System.Web.dll 版本、上次開機、待重開機、更新安裝時間、w3wp 是否在更新後才啟動；
+       CVE-2026-105519 看作業系統 build
+    2. IIS 站台、應用程式集區、log 位置、全域模組、web.config；
+       符合 CVE-2026-105519 前提（Forms 驗證＋web.config 擋沒登入的人）的應用程式
+    3. IIS W3C log：攻擊請求的特徵；沒登入卻打開了要登入的頁面（CVE-2026-105519 的可能跡象）
     4. HTTPERR log：被 HTTP.sys 擋下的攻擊請求
     5. Temporary ASP.NET Files：攻擊程式碼編譯後留下的檔案
     6. 已知攻擊留下的檔案（C:\Windows\Temp 等）、網站目錄新增或修改的程式檔
@@ -27,6 +29,8 @@
   規則與 IOC 來源（2026-12-09～10 的公開資料，仍在更新）：Searchlight Cyber、Huntress、
   Field Effect、Spectrum Security、Beazley Security、Binary Defense、nemesiis.org。
   修好的版本號來自第三方整理（nemesiis.org），以 MSRC 的 CVE-2026-142748 頁面為準。
+  CVE-2026-105519：修好的 build 來自 Microsoft 的 KB 頁面（2026-12-11 核對）；前提與找法來自
+  Tenable、watchTowr、ThreatDefence（引述 MSRC）。Microsoft 沒有公布攻擊請求的寫法。
 
 .PARAMETER Since
   從哪一天開始查（log、事件紀錄、檔案時間）。預設 2026-12-01。
@@ -78,7 +82,7 @@ $ErrorActionPreference = 'Continue'
 # 從 PowerShell 7 啟動時會繼承 7 的模組路徑，5.1 會載入到 7 的模組而失敗（例如簽章檢查）：
 # 只留 Windows PowerShell 自己的路徑（只影響這次執行）
 $env:PSModulePath = (@($env:PSModulePath -split ';' | Where-Object { $_ -and $_ -notmatch '(?i)\\PowerShell\\' })) -join ';'
-$ScriptVersion = '1.6（2026-12-10）'
+$ScriptVersion = '1.7（2026-12-11）'
 $RunStart = Get-Date
 $Computer = $env:COMPUTERNAME
 # 攻擊程式 12/8 公開；這之後新出現的東西才用較寬的標準標黃
@@ -493,6 +497,32 @@ if ($ahcPath -and (Test-Path -LiteralPath $ahcPath)) {
     Add-Coverage '這台沒有 IIS（找不到 applicationHost.config，也沒有 W3SVC 服務）：IIS 相關檢查略過'
 }
 
+# configSource 這類「放在另一個檔」的相對路徑 Rel，放在資料夾 Dir（設定檔所在的資料夾）底下能不能讀：
+# 不能指到外面（絕對路徑、..、磁碟代號），路徑上不能有連結（reparse point，可能轉到別處、網路路徑）。
+# Dir 本身是網站目錄或 IIS 設定的資料夾：和其他檢查一樣照讀（網站目錄在網路路徑上時會連過去，見檔頭說明）。
+# 可以就回傳完整路徑；不行回傳 $null，原因放在 $script:UnsafeWhy。檢查屬性不會去讀連結指到的地方
+function Resolve-SafeChild([string]$Dir, [string]$Rel) {
+    $script:UnsafeWhy = ''
+    $s = ([string]$Rel).Trim()
+    $parts = @($s -split '[\\/]' | Where-Object { $_ -and $_ -ne '.' })
+    if (-not $s -or [System.IO.Path]::IsPathRooted($s) -or $s.Contains(':') -or $parts -contains '..' -or $parts.Count -eq 0) { $script:UnsafeWhy = '指到所在資料夾以外'; return $null }
+    $cur = $Dir
+    foreach ($part in $parts) {
+        $cur = Join-Path $cur $part
+        $attr = $null
+        try { $attr = [System.IO.File]::GetAttributes($cur) }
+        catch {
+            $ie = $_.Exception
+            while ($ie.InnerException) { $ie = $ie.InnerException }
+            if ($ie -is [System.IO.FileNotFoundException] -or $ie -is [System.IO.DirectoryNotFoundException]) { break }   # 不存在：讀檔時再記
+            $script:UnsafeWhy = '讀不到路徑的屬性，無法確認有沒有經過連結'; return $null
+        }
+        if (($attr -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { $script:UnsafeWhy = ('路徑經過連結（{0}），可能轉到別的位置' -f $cur); return $null }
+    }
+    return (Join-Path $Dir ($parts -join '\'))
+}
+# applicationHost.config 的區段實際從哪個檔讀來（configSource 指到別的檔時是那個檔）：明細的依據、修改時間用
+$script:AhcSource = @{}
 # 設定區段可以用 configSource 放在另一個檔（例如 <sites configSource="sites.config" />）
 $script:SectionCache = @{}
 function Get-AhcSection([string]$XPath) {
@@ -500,12 +530,19 @@ function Get-AhcSection([string]$XPath) {
     if ($script:SectionCache.ContainsKey($XPath)) { return $script:SectionCache[$XPath] }
     $n = $iis.SelectSingleNode($XPath)
     if ($n -and $n.GetAttribute('configSource')) {
-        $src = Join-Path (Split-Path $ahcPath -Parent) $n.GetAttribute('configSource')
-        try { $ext = Read-XmlSafe -Path $src; $n = $ext.DocumentElement; Add-Coverage "IIS 設定 $XPath 在另一個檔：讀取 $src" }
-        catch {
+        $cs = $n.GetAttribute('configSource')
+        $src = Resolve-SafeChild (Split-Path $ahcPath -Parent) $cs
+        if (-not $src) {
             $n = $null
-            Add-Coverage ("IIS 設定 {0} 在另一個檔（{1}），讀不到：{2}" -f $XPath, $src, (Limit-Text $_.Exception.Message 100))
-            Add-Finding '黃' '資料不完整' ("IIS 設定 {0} 在另一個檔，讀不到：相關檢查不完整" -f $XPath) ''
+            Add-Coverage ("IIS 設定 {0} 在另一個檔（{1}），{2}，沒有去讀" -f $XPath, (Limit-Text $cs 120), $script:UnsafeWhy)
+            Add-Finding '黃' '資料不完整' ("IIS 設定 {0} 在另一個檔，沒有去讀：相關檢查不完整" -f $XPath) ''
+        } else {
+            try { $ext = Read-XmlSafe -Path $src; $n = $ext.DocumentElement; $script:AhcSource[$XPath] = $src; Add-Coverage "IIS 設定 $XPath 在另一個檔：讀取 $src" }
+            catch {
+                $n = $null
+                Add-Coverage ("IIS 設定 {0} 在另一個檔（{1}），讀不到：{2}" -f $XPath, $src, (Limit-Text $_.Exception.Message 100))
+                Add-Finding '黃' '資料不完整' ("IIS 設定 {0} 在另一個檔，讀不到：相關檢查不完整" -f $XPath) ''
+            }
         }
     }
     $script:SectionCache[$XPath] = $n
@@ -559,7 +596,7 @@ function Test-OutputAcl([string]$Dir) {
 }
 # 建立結果資料夾，權限只給 SYSTEM、Administrators 和執行的人（結果是機敏資料；
 # 也避免別人在裡面預先放捷徑，把以系統管理員身分寫入的檔案導到別的地方）
-# 上層資料夾不存在時會一起建立（README 有寫）。回傳權限有沒有確實設好（讀回來確認）
+# 上層資料夾不存在時會一起建立（DETAILS.md 有寫）。回傳權限有沒有確實設好（讀回來確認）
 function New-OutputDir([string]$Dir) {
     $acl = New-Object System.Security.AccessControl.DirectorySecurity
     $acl.SetAccessRuleProtection($true, $false)
@@ -752,13 +789,13 @@ function Test-RegKey([string]$Path) {
     catch [System.Management.Automation.ItemNotFoundException] { return 'no' }
     catch { return 'error' }
 }
-$pending = @()
+$pending = @(); $pendingUnknown = $false
 foreach ($rk in @(
         @{ Path = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending'; Name = 'CBS RebootPending' },
         @{ Path = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired'; Name = 'WindowsUpdate RebootRequired' })) {
     $st = Test-RegKey $rk.Path
     if ($st -eq 'yes') { $pending += $rk.Name }
-    elseif ($st -eq 'error') { $PatchUnknown.Add(('讀不到 {0} 機碼：無法確認有沒有等待重開機' -f $rk.Name)) }
+    elseif ($st -eq 'error') { $pendingUnknown = $true; $PatchUnknown.Add(('讀不到 {0} 機碼：無法確認有沒有等待重開機' -f $rk.Name)) }
 }
 $patch.Add('')
 if ($pending.Count -gt 0) {
@@ -769,10 +806,76 @@ if ($pending.Count -gt 0) {
     } else {
         Add-Finding '修補' '修補' '有更新在等重開機：重開機前，裝好的修補可能還沒生效' '01_修補狀態.txt'
     }
-} else { $patch.Add('待重開機：否') }
+} elseif ($pendingUnknown) { $patch.Add('待重開機：無法確認（讀不到機碼）') } else { $patch.Add('待重開機：否') }
+
+# CVE-2026-105519（IIS 的路徑等價問題）：修補是 12/10 的 Windows 緊急更新（累積更新，也包含 12/8 的作業系統修補）。
+# 看作業系統的 build：UBR 要不低於修好的版本。修好的 build、KB 來自 Microsoft 的 KB 頁面（2026-12-11 核對）
+$Fix105519 = @{
+    14393 = @{ Ubr = 9784; Kb = 'KB5143581' }    # Windows Server 2016（Windows 10 1607 LTSB 同一版號）
+    17763 = @{ Ubr = 9625; Kb = 'KB5143582' }    # Windows Server 2019（Windows 10 1809 LTSC 同一版號）
+    20348 = @{ Ubr = 6019; Kb = 'KB5143584' }    # Windows Server 2022
+    26100 = @{ Ubr = 34034; Kb = 'KB5143580' }   # Windows Server 2025（Windows 11 24H2 也是 26100，但版號是另一套，不在表裡）
+}
+# Windows Server 2025 Datacenter: Azure Edition 的 hotpatch（build 26100.33922，不用重開機）
+$Hotpatch105519 = 'KB5143588'
+# Ubr：讀不到時傳 -1。HasHotpatch：$true、$false；查不到已安裝的更新清單時是 $null（不能當成「沒有」）
+function Get-Patch105519([int]$Build, [int]$Ubr, [string]$InstallType, $HasHotpatch) {
+    if ($Build -in 9200, 9600) { return [pscustomobject]@{ State = 'nofix'; Fixed = ''; Kb = ''; Why = '' } }
+    $t = $Fix105519[$Build]
+    if (-not $t -or ($Build -eq 26100 -and $InstallType -notlike 'Server*')) { return [pscustomobject]@{ State = 'unknown'; Fixed = ''; Kb = ''; Why = '不在修好版本的對照表裡' } }
+    $fixed = '{0}.{1}' -f $Build, $t.Ubr
+    if ($Ubr -lt 0) { return [pscustomobject]@{ State = 'unknown'; Fixed = $fixed; Kb = $t.Kb; Why = '讀不到作業系統 build 的最後一段（UBR）' } }
+    if ($Ubr -ge $t.Ubr) { return [pscustomobject]@{ State = 'ok'; Fixed = $fixed; Kb = $t.Kb; Why = '' } }
+    if ($Build -eq 26100) {
+        if ($HasHotpatch -eq $true) { return [pscustomobject]@{ State = 'hotpatch'; Fixed = $fixed; Kb = $Hotpatch105519; Why = '' } }
+        if ($null -eq $HasHotpatch) { return [pscustomobject]@{ State = 'unknown'; Fixed = $fixed; Kb = $t.Kb; Why = ('低於 {0}，又查不到已安裝的更新清單，無法確認有沒有 hotpatch {1}' -f $fixed, $Hotpatch105519) } }
+    }
+    return [pscustomobject]@{ State = 'old'; Fixed = $fixed; Kb = $t.Kb; Why = '' }
+}
+$osUbr = -1
+if ($cv -and $null -ne $cv.UBR) { $osUbr = [int]$cv.UBR }
+$hasHp = $false
+if ($osBuild -eq 26100 -and $osUbr -ge 0 -and $osUbr -lt $Fix105519[26100].Ubr) {
+    try { $hasHp = [bool](@(Get-HotFix -ErrorAction Stop) | Where-Object { $_.HotFixID -eq $Hotpatch105519 }) } catch { $hasHp = $null }
+}
+$instType = ''
+if ($cv) { $instType = [string]$cv.InstallationType }
+$P105 = Get-Patch105519 $osBuild $osUbr $instType $hasHp
+$ubrText = [string]$osUbr
+if ($osUbr -lt 0) { $ubrText = '?' }
+$patch.Add('')
+$patch.Add('CVE-2026-105519（IIS，12/10 的 Windows 緊急更新；看作業系統 build）：')
+switch ($P105.State) {
+    'ok' {
+        if ($pending.Count -gt 0) {
+            $patch.Add(('  build {0}.{1}，已是修好的版本 {2}（{3}），但有更新在等重開機：重開機前不能確定修補已生效' -f $osBuild, $ubrText, $P105.Fixed, $P105.Kb))
+            $PatchUnknown.Add('CVE-2026-105519：作業系統 build 已是修好的版本，但有更新在等重開機，重開機前不能確定修補都已生效；建議重開機')
+        } elseif ($pendingUnknown) {
+            # 讀不到待重開機的機碼：摘要已列「無法確認」，這裡也不說「已修補」
+            $patch.Add(('  build {0}.{1}，已是修好的版本 {2}（{3}），但讀不到待重開機的機碼：不能確定修補已生效' -f $osBuild, $ubrText, $P105.Fixed, $P105.Kb))
+        } else {
+            $patch.Add(('  build {0}.{1}，不低於修好的版本 {2}（{3}）：已修補' -f $osBuild, $ubrText, $P105.Fixed, $P105.Kb))
+        }
+    }
+    'hotpatch' { $patch.Add(('  build {0}.{1}，已裝 hotpatch {2}（不用重開機）：已修補' -f $osBuild, $ubrText, $P105.Kb)) }
+    'old' {
+        $why = '還沒修補'
+        if ($pending.Count -gt 0) { $why = '還沒修補，或已經裝了、還沒重開機（目前有更新在等重開機）' }
+        $patch.Add(('  build {0}.{1}，低於修好的版本 {2}（{3}）：{4}' -f $osBuild, $ubrText, $P105.Fixed, $P105.Kb, $why))
+        Add-Finding '修補' '修補' ('CVE-2026-105519：作業系統 build {0}.{1} 低於修好的版本 {2}，{3}。裝 12/10 的 Windows 緊急更新（{4}）並重開機；重開機前先加 -CollectEvidence 跑一次保全證據' -f $osBuild, $ubrText, $P105.Fixed, $why, $P105.Kb) '01_修補狀態.txt'
+    }
+    'nofix' {
+        $patch.Add('  Windows Server 2012／2012 R2：Microsoft 的修補清單裡沒有')
+        $PatchUnknown.Add('CVE-2026-105519：Microsoft 的修補清單沒有 Windows Server 2012／2012 R2，無法確認有沒有影響：當作會被打（隔離或停掉 ASP.NET 網站，規劃搬遷）')
+    }
+    default {
+        $patch.Add(('  build {0}.{1}：{2}，請對照 MSRC' -f $osBuild, $ubrText, $P105.Why))
+        $PatchUnknown.Add(('CVE-2026-105519：這版 Windows（build {0}.{1}）{2}：請對照 MSRC' -f $osBuild, $ubrText, $P105.Why))
+    }
+}
 
 # 更新安裝紀錄
-# 這次修補的 KB（第三方整理，見 README）：用來找安裝時間、判斷安裝失敗和這次修補有沒有關係
+# 這次修補的 KB（第三方整理，見 DETAILS.md）：用來找安裝時間、判斷安裝失敗和這次修補有沒有關係
 # KB5139772 是 Windows Update 上顯示的 Server 2019 .NET 合併更新（開發區實際看到，裡面的 4.8 元件是 KB5137289）
 $FixKbs = @('KB5137289', 'KB5137290', 'KB5137287', 'KB5137284', 'KB5137295', 'KB5134786', 'KB5139772')
 # 這次修補（上面的 KB）的安裝完成時間：比對 w3wp 的啟動時間只用它
@@ -988,9 +1091,15 @@ if ($iis) {
             foreach ($vd in $app.SelectNodes('virtualDirectory')) {
                 $pp = [Environment]::ExpandEnvironmentVariables($vd.GetAttribute('physicalPath'))
                 if ($pp -and -not $WebRoots.Contains($pp)) { $WebRoots.Add($pp) }
+                # allowSubDirConfig="false"：IIS 不讀這個虛擬目錄底下子資料夾的 web.config（CVE-2026-105519 的判斷用）
+                $asd = $vd.GetAttribute('allowSubDirConfig')
+                foreach ($dn in @($app.SelectSingleNode('virtualDirectoryDefaults'), $s.SelectSingleNode('virtualDirectoryDefaults'), $sitesNode.SelectSingleNode('virtualDirectoryDefaults'))) {
+                    if (-not $asd -and $dn) { $asd = $dn.GetAttribute('allowSubDirConfig') }
+                }
+                if (-not $asd) { $asd = 'true' }
                 $siteRows.Add([pscustomobject]@{
                     SiteId = $sid; Site = $sname; Bindings = $bind; AppPath = $app.GetAttribute('path')
-                    VirtualDir = $vd.GetAttribute('path'); PhysicalPath = $pp; AppPool = $pool; LogDir = $siteLogDir
+                    VirtualDir = $vd.GetAttribute('path'); PhysicalPath = $pp; AppPool = $pool; LogDir = $siteLogDir; AllowSubDirConfig = $asd
                 })
             }
         }
@@ -1128,13 +1237,20 @@ $cfgFiles = @(
     "$env:WINDIR\Microsoft.NET\Framework\v4.0.30319\Config\web.config"
 ) + @($WebRoots | ForEach-Object { Join-Path $_ 'web.config' })
 $CfgProblems = New-Object System.Collections.Generic.List[string]
-# 設定區段可以用 configSource 放在另一個檔（相對於設定檔所在的資料夾）：照著讀
+# 設定區段可以用 configSource 放在另一個檔：ASP.NET 只接受設定檔所在資料夾（或子資料夾）裡的相對路徑。
+# 指到外面、在網路路徑上、或路徑上有連結（reparse point，可能轉到網路路徑，讀了會用執行者的身分連過去）的都不讀：
+# 回傳 $null，原因記在 $CfgProblems（判斷規則見 Resolve-SafeChild）
+function Get-CfgSourcePath([string]$CfgPath, [string]$Src) {
+    $p = Resolve-SafeChild (Split-Path $CfgPath -Parent) $Src
+    if (-not $p) { $CfgProblems.Add(('{0}：configSource（{1}）{2}，沒有去讀' -f $CfgPath, (Limit-Text $Src 120), $script:UnsafeWhy)) }
+    return $p
+}
 function Get-CfgSections($Doc, [string]$Name, [string]$CfgPath) {
     foreach ($n in @($Doc.SelectNodes("//*[local-name()='$Name']"))) {
         $src = $n.GetAttribute('configSource')
         if (-not $src) { $n; continue }
-        $p = Join-Path (Split-Path $CfgPath -Parent) $src
-        if (Test-RemotePath $p) { $CfgProblems.Add(('{0}：{1} 放在網路路徑上的另一個檔（{2}），沒有去讀' -f $CfgPath, $Name, $p)); continue }
+        $p = Get-CfgSourcePath $CfgPath $src
+        if (-not $p) { continue }
         try { (Read-XmlSafe -Path $p).DocumentElement }
         catch { $CfgProblems.Add(('{0}：{1} 放在另一個檔（{2}），讀不到（{3}）' -f $CfgPath, $Name, $p, (Limit-Text $_.Exception.Message 80))) }
     }
@@ -1196,6 +1312,514 @@ foreach ($cf in $cfgFiles) {
         Add-Finding '黃' 'IIS 設定' ("$cf 在 {0} 被改過：確認是佈署或你們改的" -f (Format-Time $fi.LastWriteTime)) '02_web.config.csv'
     }
 }
+
+# ---- CVE-2026-105519 的前提：ASP.NET Forms 驗證＋設定檔的存取限制（web.config 的 authorization）----
+# 列出符合的應用程式，並記下各路徑擋不擋沒登入的人：IIS log 的「沒登入卻打開要登入的頁面」要用。
+# 前提是資安廠商引述 MSRC 的說法；只靠程式檢查登入的應用程式不在已知前提內，但 Microsoft 沒說一定沒事。
+# 路徑一律用「站台層」的網址路徑比對：小寫、用 /、前後不帶 /（'' 是站台的根目錄）。
+# 判斷用的是執行當下的設定：設定改過的話，之前的 log 可能判錯（明細會寫出依據的設定檔與修改時間）
+$MaxSubCfg = 300; $MaxCfgDepth = 10; $MaxCfgDirs = 20000
+function Join-Url([string]$A, [string]$B) {
+    $a = $A.Replace('\', '/').Trim('/'); $b = $B.Replace('\', '/').Trim('/')
+    if (-not $a) { return $b.ToLowerInvariant() }
+    if (-not $b) { return $a.ToLowerInvariant() }
+    return ($a + '/' + $b).ToLowerInvariant()
+}
+function Get-SegCount([string]$Url) { if (-not $Url) { return 0 }; return $Url.Split('/').Count }
+# Url 在不在 Prefix 底下（含相同）
+function Test-UrlUnder([string]$Url, [string]$Prefix) { return ($Prefix -eq '' -or $Url -eq $Prefix -or $Url.StartsWith($Prefix + '/')) }
+# 路徑現在的狀態：file、dir、link（連結，不跟著走）、absent（不存在）、error（讀不到，不能當成不存在）
+function Get-PathState([string]$Path) {
+    try {
+        $a = [System.IO.File]::GetAttributes($Path)
+        if (($a -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return 'link' }
+        if (($a -band [System.IO.FileAttributes]::Directory) -ne 0) { return 'dir' }
+        return 'file'
+    } catch {
+        $ie = $_.Exception
+        while ($ie.InnerException) { $ie = $ie.InnerException }
+        if ($ie -is [System.IO.FileNotFoundException] -or $ie -is [System.IO.DirectoryNotFoundException]) { return 'absent' }
+        return 'error'
+    }
+}
+# 網站目錄的實體路徑：磁碟根目錄（D:\）要留著反斜線（D: 是「那顆磁碟的目前資料夾」），其他的拿掉結尾的反斜線
+function Format-PhysPath([string]$Path) {
+    $p = [string]$Path
+    if ($p -match '^[A-Za-z]:\\+$') { return $p.Substring(0, 3) }
+    return $p.TrimEnd('\')
+}
+# 預設文件（IIS 的 defaultDocument）：沒讀到設定時用 IIS 的預設清單
+$IisDefaultDocs = @('default.htm', 'default.asp', 'index.htm', 'index.html', 'iisstart.htm', 'default.aspx')
+function New-DefDocState($From) {
+    $s = [pscustomobject]@{ Enabled = $true; Files = (New-Object System.Collections.Generic.List[string]) }
+    if ($From) { $s.Enabled = $From.Enabled; $s.Files.AddRange([string[]]$From.Files.ToArray()) } else { $s.Files.AddRange([string[]]$IisDefaultDocs) }
+    return $s
+}
+# 套用一段 defaultDocument 設定：enabled、clear、remove；下層加的檔排在前面（IIS 對預設文件清單的做法）
+function Update-DefDocs($State, $Node) {
+    if (-not $Node) { return }
+    $en = [string]$Node.GetAttribute('enabled')
+    if ($en) { $State.Enabled = ($en -ne 'false') }
+    $files = $Node.SelectSingleNode("*[local-name()='files']")
+    if (-not $files) { return }
+    $adds = New-Object System.Collections.Generic.List[string]
+    foreach ($c in @($files.ChildNodes)) {
+        if ($c.NodeType -ne [System.Xml.XmlNodeType]::Element) { continue }
+        $v = ([string]$c.GetAttribute('value')).Trim().ToLowerInvariant()
+        if ($c.LocalName -eq 'clear') { $State.Files.Clear(); $adds.Clear() }
+        elseif ($c.LocalName -eq 'remove') { [void]$State.Files.Remove($v); [void]$adds.Remove($v) }
+        elseif ($c.LocalName -eq 'add' -and $v -and -not $adds.Contains($v)) { [void]$State.Files.Remove($v); $adds.Add($v) }
+    }
+    $State.Files.InsertRange(0, [string[]]$adds.ToArray())
+}
+# 設定區段放在另一個檔（configSource）時照著讀；讀的是哪個檔記在 $script:LastCfgFile（明細的依據、修改時間用）
+function Resolve-CfgNode($Node, [string]$CfgPath) {
+    $script:LastCfgFile = ''
+    if (-not $Node) { return $null }
+    $src = $Node.GetAttribute('configSource')
+    if (-not $src) { return $Node }
+    $p = Get-CfgSourcePath $CfgPath $src
+    if (-not $p) { return $null }
+    try { $d = (Read-XmlSafe -Path $p).DocumentElement; $script:LastCfgFile = $p; return $d }
+    catch { $CfgProblems.Add(('{0}：{1} 放在另一個檔（{2}），讀不到（{3}）' -f $CfgPath, $Node.LocalName, $p, (Limit-Text $_.Exception.Message 80))); return $null }
+}
+function Split-List([string]$Text) { return @(([string]$Text) -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
+# ASP.NET 的規則（system.web/authorization）：allow、deny 照順序留下
+function Get-AspRules($Auth) {
+    $out = New-Object System.Collections.Generic.List[object]
+    if (-not $Auth) { return ,$out }
+    foreach ($r in @($Auth.ChildNodes)) {
+        if ($r.NodeType -ne [System.Xml.XmlNodeType]::Element) { continue }
+        $k = $r.LocalName.ToLowerInvariant()
+        if ($k -ne 'allow' -and $k -ne 'deny') { continue }
+        $out.Add([pscustomobject]@{ Op = $k; Access = $k; Users = @(Split-List $r.GetAttribute('users')); Roles = [string]$r.GetAttribute('roles')
+            Verbs = @(Split-List $r.GetAttribute('verbs') | ForEach-Object { $_.ToUpperInvariant() }) })
+    }
+    return ,$out
+}
+# IIS URL 授權（system.webServer/security/authorization）：add、remove、clear 照順序留下
+function Get-IisRules($Auth) {
+    $out = New-Object System.Collections.Generic.List[object]
+    if (-not $Auth) { return ,$out }
+    foreach ($r in @($Auth.ChildNodes)) {
+        if ($r.NodeType -ne [System.Xml.XmlNodeType]::Element) { continue }
+        $k = $r.LocalName.ToLowerInvariant()
+        if ($k -notin 'add', 'remove', 'clear') { continue }
+        $acc = ([string]$r.GetAttribute('accessType')).ToLowerInvariant()
+        $out.Add([pscustomobject]@{ Op = $k; Access = $acc; Users = @(Split-List $r.GetAttribute('users')); Roles = [string]$r.GetAttribute('roles')
+            Verbs = @(Split-List $r.GetAttribute('verbs') | ForEach-Object { $_.ToUpperInvariant() }) })
+    }
+    return ,$out
+}
+# 這條規則管不管得到沒登入的人（users 有 ? 或 *；只寫 roles、具名帳號的管不到）用這個 HTTP 方法的請求
+function Test-RuleAnon($Rule, [string]$Method) {
+    if (-not ($Rule.Users -contains '?' -or $Rule.Users -contains '*')) { return $false }
+    if (@($Rule.Verbs).Count -gt 0 -and $Rule.Verbs -notcontains $Method) { return $false }
+    return $true
+}
+function Get-RuleKey($Rule) { return ('{0}|{1}|{2}' -f ((@($Rule.Users) -join ',').ToLowerInvariant()), ([string]$Rule.Roles).ToLowerInvariant(), (@($Rule.Verbs) -join ',')) }
+function Format-Rules($Rules) {
+    return (@(foreach ($r in $Rules) {
+        $t = $r.Access
+        if ($r.Op -in 'remove', 'clear') { $t = $r.Op }
+        if (@($r.Users).Count) { $t += ' ' + (@($r.Users) -join ',') }
+        if ($r.Roles) { $t += ' roles=' + $r.Roles }
+        if (@($r.Verbs).Count) { $t += ' verbs=' + (@($r.Verbs) -join ',') }
+        $t
+    }) -join '、')
+}
+$script:LevelOrder = 0
+# 一個設定檔裡各層（設定檔所在資料夾本身、各個 <location path>）的存取規則與驗證方式，加進 $Ctx.Levels。
+# DirUrl：設定檔所在資料夾的站台層網址路徑；App：設定檔所屬的應用程式；Time：設定檔的修改時間
+# （規則放在 configSource 指到的檔時，依據與時間用那個檔的）
+function Add-CfgLevels($Ctx, $Doc, [string]$CfgPath, [string]$DirUrl, [string]$Label, $App, $Time, [bool]$IsAppRoot) {
+    $root = $Doc.DocumentElement
+    if (-not $root) { return }
+    $depth = Get-SegCount $DirUrl
+    $items = New-Object System.Collections.Generic.List[object]
+    $items.Add([pscustomobject]@{ Prefix = $DirUrl; Node = $root; Where = $Label; NoInherit = $false; IsDot = $true })
+    foreach ($l in @($root.SelectNodes("*[local-name()='location']"))) {
+        $p = ([string]$l.GetAttribute('path')).Trim().Replace('\', '/').Trim('/')
+        $dot = ($p -eq '' -or $p -eq '.')
+        $w = $Label
+        if (-not $dot) { $w = '{0} <location {1}>' -f $Label, $p } else { $p = '' }
+        $items.Add([pscustomobject]@{ Prefix = (Join-Url $DirUrl $p); Node = $l; Where = $w; NoInherit = ($l.GetAttribute('inheritInChildApplications') -eq 'false'); IsDot = $dot })
+    }
+    $xpaths = [ordered]@{
+        asp = "*[local-name()='system.web']/*[local-name()='authorization']"
+        iis = "*[local-name()='system.webServer']/*[local-name()='security']/*[local-name()='authorization']"
+        auth = "*[local-name()='system.web']/*[local-name()='authentication']"
+    }
+    foreach ($it in $items) {
+        $script:LevelOrder++
+        foreach ($kind in @($xpaths.Keys)) {
+            # 驗證方式只在應用程式那一層有效：應用程式根目錄的設定檔本身（含 <location path=".">），或 <location> 指到的應用程式
+            if ($kind -eq 'auth' -and $it.IsDot -and -not $IsAppRoot) { continue }
+            $raw = $it.Node.SelectSingleNode($xpaths[$kind])
+            if (-not $raw) { continue }
+            $node = Resolve-CfgNode $raw $CfgPath
+            $file = $script:LastCfgFile
+            if (-not $node) { continue }
+            $where = $it.Where; $t = $Time
+            if ($file) { $where += '（' + [System.IO.Path]::GetFileName($file) + '）'; try { $t = [System.IO.File]::GetLastWriteTime($file) } catch { } }
+            $lv = [ordered]@{ Kind = $kind; Prefix = $it.Prefix; Seg = (Get-SegCount $it.Prefix); Depth = $depth; Order = $script:LevelOrder; App = $App; NoInherit = $it.NoInherit; Time = $t; Where = $where }
+            if ($kind -eq 'auth') {
+                $login = ''
+                $fn = $node.SelectSingleNode("*[local-name()='forms']")
+                if ($fn) { $login = [string]$fn.GetAttribute('loginUrl') }
+                $lv.Mode = [string]$node.GetAttribute('mode'); $lv.LoginUrl = $login
+            } else {
+                if ($kind -eq 'asp') { $rules = Get-AspRules $node } else { $rules = Get-IisRules $node; $lv.Where = $where + '（IIS URL 授權）' }
+                if ($rules.Count -eq 0) { continue }
+                $lv.Rules = $rules
+            }
+            $Ctx.Levels.Add([pscustomobject]$lv)
+        }
+    }
+}
+# 這一層的設定給不給這個應用程式。inheritInChildApplications="false" 的只給目標路徑所屬的應用程式（App 在建好站台資料後改成它）
+function Test-LevelFor($Level, $App) { return (-not $Level.NoInherit -or [object]::ReferenceEquals($Level.App, $App)) }
+# 網址路徑屬於哪個應用程式：路徑最長的那一個（Apps 依網址長度由長到短排）
+function Find-App($Ctx, [string]$Url) {
+    foreach ($a in $Ctx.Apps) { if (Test-UrlUnder $Url $a.AppUrl) { return $a } }
+    return $null
+}
+# 登入頁（ASP.NET 自動放行，不必另外設定）相對於應用程式根目錄的路徑（'' 是應用程式根目錄），沒寫是 login.aspx。
+# 寫成完整網址（https://…）時 ASP.NET 不會自動放行（要另外用 <location> 開放），回傳 $null
+function Get-LoginRel([string]$LoginUrl, [string]$AppUrl) {
+    $u = ([string]$LoginUrl).Trim()
+    if (-not $u) { $u = 'login.aspx' }
+    if ($u -match '^[a-zA-Z][a-zA-Z0-9+.-]*:' -or $u.StartsWith('//')) { return $null }
+    $u = ($u -split '\?')[0].Replace('\', '/')
+    if ($u.StartsWith('~')) { return $u.TrimStart('~').Trim('/').ToLowerInvariant() }
+    if ($u.StartsWith('/')) {
+        $p = $u.Trim('/').ToLowerInvariant()
+        if (-not $AppUrl) { return $p }
+        if ($p -eq $AppUrl) { return '' }
+        if ($p.StartsWith($AppUrl + '/')) { return $p.Substring($AppUrl.Length + 1) }
+        return $null
+    }
+    return $u.Trim('/').ToLowerInvariant()
+}
+# 應用程式實際的驗證方式與登入頁：從最接近的設定往上找，Mode、LoginUrl 各自找（子應用程式只寫了 mode 時，登入頁照上層）
+function Resolve-AppAuth($Ctx, $App) {
+    $cands = @($Ctx.Levels | Where-Object { $_.Kind -eq 'auth' -and (Test-UrlUnder $App.AppUrl $_.Prefix) -and (Test-LevelFor $_ $App) } |
+        Sort-Object @{ Expression = 'Seg'; Descending = $true }, @{ Expression = 'Depth'; Descending = $true }, @{ Expression = 'Order'; Descending = $false })
+    $mode = ''; $login = ''
+    foreach ($c in $cands) {
+        if (-not $mode -and $c.Mode) { $mode = $c.Mode }
+        if (-not $login -and $c.LoginUrl) { $login = $c.LoginUrl }
+    }
+    $App.Mode = $mode; $App.LoginUrl = $login
+    $App.Forms = ($mode -eq 'Forms')
+    $App.LoginRel = Get-LoginRel $login $App.AppUrl
+}
+# ASP.NET：從最接近的層往上，每一層照順序，第一條管得到沒登入的人的規則決定。同一個路徑上，
+# 子資料夾自己的 web.config 比上層的 <location> 優先。都沒有就是允許（.NET 預設 allow *）
+function Get-AspDecision($Ctx, [string]$Url, $App, [string]$Method) {
+    $levels = @($Ctx.Levels | Where-Object { $_.Kind -eq 'asp' -and (Test-UrlUnder $Url $_.Prefix) -and (Test-LevelFor $_ $App) } |
+        Sort-Object @{ Expression = 'Seg'; Descending = $true }, @{ Expression = 'Depth'; Descending = $true }, @{ Expression = 'Order'; Descending = $false })
+    foreach ($lv in $levels) {
+        foreach ($r in $lv.Rules) { if (Test-RuleAnon $r $Method) { return [pscustomobject]@{ Decision = $r.Access; Level = $lv } } }
+    }
+    return [pscustomobject]@{ Decision = 'allow'; Level = $null }
+}
+# IIS URL 授權：規則從伺服器、站台一路累積到這個路徑（clear 清掉、remove 拿掉），最後 Deny 優先；
+# 沒有 Allow 管得到沒登入的人就是擋。讀不到伺服器層的設定時，用 IIS 的預設（Allow *）
+function Get-IisDecision($Ctx, [string]$Url, $App, [string]$Method) {
+    $levels = @($Ctx.Levels | Where-Object { $_.Kind -eq 'iis' -and (Test-UrlUnder $Url $_.Prefix) -and (Test-LevelFor $_ $App) } | Sort-Object Seg, Depth, Order)
+    if ($levels.Count -eq 0) { return [pscustomobject]@{ Decision = 'allow'; Level = $null } }
+    $eff = New-Object System.Collections.Generic.List[object]
+    if (-not $Ctx.HasServerIis) { $eff.Add([pscustomobject]@{ Op = 'add'; Access = 'allow'; Users = @('*'); Roles = ''; Verbs = @(); Level = $null }) }
+    foreach ($lv in $levels) {
+        foreach ($r in $lv.Rules) {
+            if ($r.Op -eq 'clear') { $eff.Clear(); continue }
+            if ($r.Op -eq 'remove') {
+                $k = Get-RuleKey $r
+                # List[object] 不能直接包 @(...)：部分 Windows PowerShell 5.1（例如 5.1.26100）會丟「引數類型不相容」
+                foreach ($e in $eff.ToArray()) { if ((Get-RuleKey $e) -eq $k) { [void]$eff.Remove($e) } }
+                continue
+            }
+            $eff.Add([pscustomobject]@{ Op = 'add'; Access = $r.Access; Users = $r.Users; Roles = $r.Roles; Verbs = $r.Verbs; Level = $lv })
+        }
+    }
+    $allow = $null
+    foreach ($e in $eff) {
+        if (-not (Test-RuleAnon $e $Method)) { continue }
+        if ($e.Access -eq 'deny') { return [pscustomobject]@{ Decision = 'deny'; Level = $e.Level } }
+        if (-not $allow) { $allow = $e }
+    }
+    if ($allow) { return [pscustomobject]@{ Decision = 'allow'; Level = $allow.Level } }
+    return [pscustomobject]@{ Decision = 'deny'; Level = $levels[-1] }
+}
+# 沒登入的人用這個方法打開這個網址：ASP.NET 和 IIS URL 授權都要過
+function Get-AnonAccess($Ctx, [string]$Url, $App, [string]$Method) {
+    $a = Get-AspDecision $Ctx $Url $App $Method
+    if ($a.Decision -eq 'deny') { return $a }
+    $i = Get-IisDecision $Ctx $Url $App $Method
+    if ($i.Decision -eq 'deny') { return $i }
+    if ($a.Level) { return $a }
+    return $i
+}
+# 應用程式裡有沒有擋沒登入的人的路徑。只有「會擋人」的規則（ASP.NET 的 deny；IIS 的 Deny、clear、remove）所在的路徑，
+# 和應用程式根目錄，可能變成擋：只看這些點。HTTP 方法看 GET、POST、規則裡寫到的，再加一個代表「其他方法」的 OTHER
+# （例如只允許 GET、POST，其他方法一律擋）。回傳依據，沒有就是 $null
+function Test-AppExposed($Ctx, $App) {
+    $pts = New-Object System.Collections.Generic.List[string]
+    $pts.Add($App.AppUrl)
+    $methods = New-Object System.Collections.Generic.List[string]
+    $methods.Add('GET'); $methods.Add('POST'); $methods.Add('OTHER')
+    foreach ($lv in $Ctx.Levels) {
+        if ($lv.Kind -eq 'auth') { continue }
+        $denyish = $false
+        foreach ($r in $lv.Rules) {
+            foreach ($v in $r.Verbs) { if (-not $methods.Contains($v)) { $methods.Add($v) } }
+            if ($r.Access -eq 'deny' -or $r.Op -in 'clear', 'remove') { $denyish = $true }
+        }
+        if (-not $denyish -or $pts.Contains($lv.Prefix) -or -not (Test-UrlUnder $lv.Prefix $App.AppUrl)) { continue }
+        if ([object]::ReferenceEquals((Find-App $Ctx $lv.Prefix), $App)) { $pts.Add($lv.Prefix) }
+    }
+    foreach ($p in $pts) {
+        foreach ($m in $methods) {
+            $d = Get-AnonAccess $Ctx $p $App $m
+            if ($d.Decision -eq 'deny') { return $d }
+        }
+    }
+    return $null
+}
+# 給人看的判斷結果（02_Forms驗證.csv）。設定沒有讀完整時不說得太肯定
+function Get-ExposureText($App) {
+    $basis = '預設'
+    if ($App.Basis -and $App.Basis.Level) { $basis = $App.Basis.Level.Where }
+    if ($App.Exposed -and $App.Incomplete) { return ('符合前提（依據：{0}）；但設定沒有讀完整，實際可能不同（見 Notes）' -f $basis) }
+    if ($App.Exposed) { return ('符合前提（依據：{0}）' -f $basis) }
+    if ($App.Incomplete) { return '無法確認（設定沒有讀完整，見 Notes）' }
+    if ($App.Forms) { return 'Forms 驗證，但設定檔沒有擋沒登入的人（只靠程式檢查登入的不在已知前提內）' }
+    return '不是 Forms 驗證'
+}
+# 一個虛擬目錄的實體資料夾裡，由淺到深找 web.config。站台裡別的應用程式、虛擬目錄管的網址（Shadow）不進去，
+# 連結資料夾不進去；深度、資料夾數（排進來的就算）、設定檔數有上限。沒找完整時 Incomplete 是 $true，原因加進 Notes
+function Find-WebConfigs([string]$Root, [string]$RootUrl, [string[]]$Shadow, $Notes) {
+    $found = New-Object System.Collections.Generic.List[object]
+    $q = New-Object System.Collections.Generic.Queue[object]
+    $q.Enqueue([pscustomobject]@{ Dir = $Root; Rel = ''; Depth = 0 })
+    $queued = 1; $seen = 0; $denied = 0; $links = 0; $capped = $false; $deep = 0
+    while ($q.Count -gt 0) {
+        $c = $q.Dequeue()
+        $seen++
+        $cfg = Join-Path $c.Dir 'web.config'
+        $cs = Get-PathState $cfg
+        if ($cs -eq 'error') { $denied++ }
+        elseif ($cs -ne 'absent') {
+            if ($found.Count -ge $MaxSubCfg) { $capped = $true; break }
+            $found.Add([pscustomobject]@{ Path = $cfg; Rel = $c.Rel })
+        }
+        try {
+            foreach ($s in [System.IO.Directory]::EnumerateDirectories($c.Dir)) {
+                if ($c.Depth -ge $MaxCfgDepth) { $deep++; break }
+                try { if (([System.IO.File]::GetAttributes($s) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { $links++; continue } } catch { $denied++; continue }
+                $name = [System.IO.Path]::GetFileName($s)
+                $rel = $name
+                if ($c.Rel) { $rel = $c.Rel + '/' + $name }
+                $u = Join-Url $RootUrl $rel
+                $own = $true
+                foreach ($x in $Shadow) { if (Test-UrlUnder $u $x) { $own = $false; break } }
+                if (-not $own) { continue }
+                if ($queued -ge $MaxCfgDirs) { $capped = $true; break }
+                $q.Enqueue([pscustomobject]@{ Dir = $s; Rel = $rel; Depth = $c.Depth + 1 }); $queued++
+            }
+        } catch { $denied++ }
+    }
+    if ($capped) { $Notes.Add(('{0}：資料夾或 web.config 太多，只看了 {1} 個資料夾、{2} 個 web.config' -f $Root, $seen, $found.Count)) }
+    if ($deep -gt 0) { $Notes.Add(('{0}：超過 {1} 層的子資料夾沒有找' -f $Root, $MaxCfgDepth)) }
+    if ($denied -gt 0) { $Notes.Add(('{0}：有 {1} 個資料夾讀不到' -f $Root, $denied)) }
+    if ($links -gt 0) { $Notes.Add(('{0}：有 {1} 個連結資料夾（junction 之類）沒有進去，裡面的 web.config 沒有看' -f $Root, $links)) }
+    return [pscustomobject]@{ Configs = $found; Incomplete = ($capped -or $deep -gt 0 -or $denied -gt 0 -or $links -gt 0) }
+}
+# 一個站台的判斷資料：應用程式、虛擬目錄的對應，所有設定檔的存取規則、驗證方式、預設文件，每個應用程式符不符合前提。
+# Rows：這個站台在 02_IIS站台.csv 的列；AhcIis：applicationHost.config 伺服器層的 IIS URL 授權規則（讀不到是 $null）。
+# 網站目錄在網路路徑上時，和其他檢查一樣照讀（見檔頭說明）；網站目錄裡的連結資料夾不進去
+function New-SiteCtx([string]$SiteId, $Rows, $AhcIis) {
+    $key = 'W3SVC' + $SiteId
+    $site = [string]$Rows[0].Site
+    $ctx = [pscustomobject]@{ SiteKey = $key; Site = $site; Levels = (New-Object System.Collections.Generic.List[object]); Apps = @(); Maps = @()
+        HasServerIis = $false; Cache = @{}; DirCache = @{} }
+    $maps = @(foreach ($r in $Rows) {
+        [pscustomobject]@{ Url = (Join-Url $r.AppPath $r.VirtualDir); AppUrl = (Join-Url $r.AppPath ''); Physical = (Format-PhysPath $r.PhysicalPath)
+            IsApp = ($r.VirtualDir -eq '/'); AllowSub = ([string]$r.AllowSubDirConfig -ne 'false') }
+    })
+    $ctx.Maps = @($maps | Sort-Object { $_.Url.Length } -Descending)
+    $apps = @(foreach ($m in @($maps | Where-Object { $_.IsApp })) {
+        [pscustomobject]@{ SiteKey = $key; SiteId = $SiteId; Site = $site; AppUrl = $m.AppUrl; AppPath = ('/' + $m.AppUrl); PhysicalPath = $m.Physical
+            Mode = ''; LoginUrl = ''; LoginRel = $null; Forms = $false; Exposed = $false; Basis = $null; Incomplete = $false
+            Notes = (New-Object System.Collections.Generic.List[string]); DefNode = $null; DefDoc = $null }
+    })
+    $ctx.Apps = @($apps | Sort-Object { $_.AppUrl.Length } -Descending)
+    # 讀不到的設定：影響到的應用程式（網址在 Prefix 底下，或包含 Prefix）都標成不完整
+    $markScope = {
+        param([string]$Prefix, [string]$Why)
+        foreach ($a in $apps) { if ((Test-UrlUnder $a.AppUrl $Prefix) -or (Test-UrlUnder $Prefix $a.AppUrl)) { $a.Incomplete = $true; $a.Notes.Add($Why) } }
+    }
+    # applicationHost.config：伺服器層，以及 <location> 指到這個站台的 IIS URL 授權
+    if ($AhcIisFailed) { & $markScope '' 'applicationHost.config 伺服器層的 IIS URL 授權讀不到（見「資料範圍與缺口」）' }
+    if ($AhcIis -and $AhcIis.Count -gt 0) {
+        $ctx.HasServerIis = $true
+        $ctx.Levels.Add([pscustomobject]@{ Kind = 'iis'; Prefix = ''; Seg = 0; Depth = -2; Order = 0; App = $null; NoInherit = $false; Time = $AhcIisTime; Rules = $AhcIis; Where = $AhcIisWhere })
+    }
+    if ($iis) {
+        foreach ($loc in @($iis.SelectNodes('/configuration/location'))) {
+            $lp = ([string]$loc.GetAttribute('path')).Replace('\', '/').Trim('/')
+            $prefix = $null; $dep = -1
+            if ($lp -eq '') { $prefix = ''; $dep = -2 }
+            elseif ($lp -ieq $site) { $prefix = '' }
+            elseif ($lp.StartsWith($site + '/', [StringComparison]::OrdinalIgnoreCase)) { $prefix = $lp.Substring($site.Length + 1).ToLowerInvariant() }
+            if ($null -eq $prefix) { continue }
+            $raw = $loc.SelectSingleNode("*[local-name()='system.webServer']/*[local-name()='security']/*[local-name()='authorization']")
+            if (-not $raw) { continue }
+            $before = $CfgProblems.Count
+            $n = Resolve-CfgNode $raw $ahcPath
+            $file = $script:LastCfgFile
+            if ($CfgProblems.Count -gt $before) { & $markScope $prefix ('applicationHost.config <location {0}> 的 IIS URL 授權讀不到' -f $lp) }
+            $where = 'applicationHost.config <location {0}>' -f $lp
+            $t = $AhcTime
+            if ($file) { $where += '（' + [System.IO.Path]::GetFileName($file) + '）'; try { $t = [System.IO.File]::GetLastWriteTime($file) } catch { } }
+            $rules = Get-IisRules $n
+            if ($rules.Count -gt 0) {
+                $ctx.Levels.Add([pscustomobject]@{ Kind = 'iis'; Prefix = $prefix; Seg = (Get-SegCount $prefix); Depth = $dep; Order = 0; App = $null
+                    NoInherit = ($loc.GetAttribute('inheritInChildApplications') -eq 'false'); Time = $t; Rules = $rules; Where = $where })
+            }
+        }
+    }
+    foreach ($m in $maps) {
+        $app = $null
+        foreach ($a in $apps) { if ($a.AppUrl -eq $m.AppUrl) { $app = $a; break } }
+        if (-not $app -or -not $m.Physical) { continue }
+        # 實體路徑：不存在就略過（網站資料夾已刪、設定還留著，打不開）；讀不到不能當成不存在
+        $ps = Get-PathState $m.Physical
+        if ($ps -eq 'absent') { continue }
+        if ($ps -eq 'error' -or $ps -eq 'file') { $app.Incomplete = $true; $app.Notes.Add(('{0} 讀不到，裡面的 web.config 沒有看' -f $m.Physical)); continue }
+        if ($m.AllowSub) {
+            $shadow = @($maps | Where-Object { $_.Url -ne $m.Url -and (Test-UrlUnder $_.Url $m.Url) } | ForEach-Object { $_.Url })
+            $fw = Find-WebConfigs $m.Physical $m.Url $shadow $app.Notes
+            if ($fw.Incomplete) { $app.Incomplete = $true }
+            $cfgs = $fw.Configs.ToArray()
+        } else {
+            # allowSubDirConfig="false"：IIS 只讀這個虛擬目錄根目錄的 web.config
+            $rc = Join-Path $m.Physical 'web.config'
+            $rs = Get-PathState $rc
+            $cfgs = @()
+            if ($rs -eq 'error') { $app.Incomplete = $true; $app.Notes.Add(('{0} 讀不到' -f $rc)) }
+            elseif ($rs -ne 'absent') { $cfgs = @([pscustomobject]@{ Path = $rc; Rel = '' }) }
+        }
+        foreach ($cf in $cfgs) {
+            $label = 'web.config'
+            if ($cf.Rel) { $label = $cf.Rel.Replace('/', '\') + '\web.config' }
+            if ($m.Url -ne $m.AppUrl) { $label = '（虛擬目錄 /' + $m.Url + '）' + $label }
+            $before = $CfgProblems.Count
+            $doc = $null; $time = $null
+            try {
+                $time = [System.IO.File]::GetLastWriteTime($cf.Path)
+                $doc = Read-XmlSafe -Path $cf.Path
+            } catch {
+                $CfgProblems.Add(('{0}：讀不到或不是正確的 XML（{1}），存取規則沒有判斷（CVE-2026-105519）' -f $cf.Path, (Limit-Text $_.Exception.Message 80)))
+            }
+            $isRoot = ($m.IsApp -and -not $cf.Rel)
+            if ($doc) {
+                Add-CfgLevels $ctx $doc $cf.Path (Join-Url $m.Url $cf.Rel) $label $app $time $isRoot
+                if ($isRoot) { $app.DefNode = Resolve-CfgNode ($doc.SelectSingleNode("/*/*[local-name()='system.webServer']/*[local-name()='defaultDocument']")) $cf.Path }
+            }
+            if ($CfgProblems.Count -gt $before) {
+                $why = '{0} 沒有讀完整（見「資料範圍與缺口」）' -f $label
+                if ($doc) { & $markScope (Join-Url $m.Url $cf.Rel) $why } else { $app.Incomplete = $true; $app.Notes.Add($why) }
+            }
+        }
+    }
+    # inheritInChildApplications="false"：設定只給目標路徑所屬的應用程式（不是寫設定的那個）
+    foreach ($lv in $ctx.Levels) { if ($lv.NoInherit) { $lv.App = Find-App $ctx $lv.Prefix } }
+    # 由上往下：上層應用程式的設定沒讀完整，子應用程式繼承到的也不確定；預設文件清單照上層再套自己的
+    foreach ($a in @($apps | Sort-Object { $_.AppUrl.Length })) {
+        $par = $null
+        foreach ($p in $apps) {
+            if (-not [object]::ReferenceEquals($a, $p) -and $p.AppUrl -ne $a.AppUrl -and (Test-UrlUnder $a.AppUrl $p.AppUrl)) {
+                if (-not $par -or $p.AppUrl.Length -gt $par.AppUrl.Length) { $par = $p }
+                if ($p.Incomplete) { $a.Incomplete = $true; $a.Notes.Add(('上層應用程式（{0}）的設定沒有讀完整' -f $p.AppPath)) }
+            }
+        }
+        $from = $AhcDefDoc
+        if ($par) { $from = $par.DefDoc }
+        $a.DefDoc = New-DefDocState $from
+        Update-DefDocs $a.DefDoc $a.DefNode
+    }
+    foreach ($a in $apps) {
+        Resolve-AppAuth $ctx $a
+        if ($a.Forms) {
+            $b = Test-AppExposed $ctx $a
+            if ($b) { $a.Exposed = $true; $a.Basis = $b }
+        }
+    }
+    return $ctx
+}
+
+$FormsApps = New-Object System.Collections.Generic.List[object]
+$SiteCtx = @{}        # 所有站台的判斷資料
+$AnonSites = @{}      # 有符合前提應用程式的站台（IIS log 只看這些）
+# log 的 s-sitename：預設是 W3SVC<編號>；也可能是站台名稱。兩種分開對照（站台名稱剛好長得像 W3SVC<編號> 時不會搞混）
+$SiteIdMap = @{}; $SiteNameMap = @{}
+$ahcIisRules = $null; $AhcTime = $null; $AhcIisTime = $null; $AhcIisFailed = $false
+$AhcIisWhere = 'applicationHost.config（伺服器）'
+$AhcDefDoc = New-DefDocState $null
+if ($iis) {
+    try { $AhcTime = [System.IO.File]::GetLastWriteTime($ahcPath) } catch { }
+    $AhcIisTime = $AhcTime
+    $xpAuth = '/configuration/system.webServer/security/authorization'
+    $rawAuth = $iis.SelectSingleNode($xpAuth)
+    $n = Get-AhcSection $xpAuth
+    if ($n) { $ahcIisRules = Get-IisRules $n }
+    elseif ($rawAuth -and $rawAuth.GetAttribute('configSource')) { $AhcIisFailed = $true }
+    $src = $script:AhcSource[$xpAuth]
+    if ($src) {
+        $AhcIisWhere = 'applicationHost.config（伺服器，{0}）' -f [System.IO.Path]::GetFileName($src)
+        try { $AhcIisTime = [System.IO.File]::GetLastWriteTime($src) } catch { }
+    }
+    Update-DefDocs $AhcDefDoc (Get-AhcSection '/configuration/system.webServer/defaultDocument')
+}
+foreach ($sid in @($siteRows | ForEach-Object { $_.SiteId } | Select-Object -Unique)) {
+    $ctx = New-SiteCtx $sid @($siteRows | Where-Object { $_.SiteId -eq $sid }) $ahcIisRules
+    $SiteCtx[$ctx.SiteKey] = $ctx
+    $SiteIdMap[$ctx.SiteKey.ToLowerInvariant()] = $ctx.SiteKey
+    if ($ctx.Site) {
+        # 同名的站台：分不出是哪一個，對不到
+        $nk = $ctx.Site.ToLowerInvariant()
+        if ($SiteNameMap.ContainsKey($nk)) { $SiteNameMap[$nk] = '' } else { $SiteNameMap[$nk] = $ctx.SiteKey }
+    }
+    foreach ($a in $ctx.Apps) { $FormsApps.Add($a) }
+    if (@($ctx.Apps | Where-Object { $_.Exposed }).Count -gt 0) { $AnonSites[$ctx.SiteKey] = $ctx }
+}
+$decText = @{ deny = '擋沒登入的人'; allow = '允許沒登入的人' }
+$formsRows = @(foreach ($a in ($FormsApps | Sort-Object SiteKey, AppUrl)) {
+    $ctx = $SiteCtx[$a.SiteKey]
+    # 這個應用程式用得到的規則：應用程式裡的，以及上層管到它的
+    $lvs = @($ctx.Levels | Where-Object { $_.Kind -ne 'auth' -and (Test-LevelFor $_ $a) -and (
+            ((Test-UrlUnder $_.Prefix $a.AppUrl) -and [object]::ReferenceEquals((Find-App $ctx $_.Prefix), $a)) -or
+            ($_.Prefix -ne $a.AppUrl -and (Test-UrlUnder $a.AppUrl $_.Prefix))) } | Sort-Object Seg, Depth, Order)
+    if (-not $a.Forms -and $lvs.Count -eq 0 -and -not $a.Incomplete) { continue }
+    $root = Get-AnonAccess $ctx $a.AppUrl $a 'GET'
+    $rootText = '允許沒登入的人（沒有設定）'
+    if ($root.Level) { $rootText = '{0}（{1}）' -f $decText[$root.Decision], $root.Level.Where }
+    elseif ($root.Decision -eq 'deny') { $rootText = $decText['deny'] }
+    $forms = '否'
+    if ($a.Forms) { $forms = '是' } elseif ($a.Incomplete) { $forms = '無法確認' }
+    [pscustomobject]@{
+        Site = $a.Site; SiteId = $a.SiteId; AppPath = $a.AppPath; PhysicalPath = $a.PhysicalPath; FormsAuth = $forms
+        LoginUrl = (Format-Cell $a.LoginUrl 200 -Secret); RootAnonymous = $rootText
+        Rules = (Limit-Text ((@($lvs | ForEach-Object { '{0}：{1}' -f $_.Where, (Format-Rules $_.Rules) })) -join '；') 2000)
+        'CVE-2026-105519' = (Get-ExposureText $a); Notes = (Limit-Text (@($a.Notes) -join '；') 1000)
+    }
+})
+[void](Export-Rows $formsRows '02_Forms驗證.csv')
+$ExposedApps = @($FormsApps | Where-Object { $_.Exposed })
+$UnsureApps = @($FormsApps | Where-Object { -not $_.Exposed -and $_.Incomplete })
+
 Add-ProblemList $CfgProblems 'web.config'
 [void](Export-Rows $cfgRows '02_web.config.csv')
 
@@ -1315,8 +1939,191 @@ function Test-BeforeSince([string]$Date, [string]$Time) {
 $W3CEncoding = [System.Text.Encoding]::UTF8
 if (-not $logInUtf8) { $W3CEncoding = [System.Text.Encoding]::Default }
 
+# CVE-2026-105519：沒登入卻打開了要登入的頁面（回應 200）。只看有符合前提應用程式的站台，每個應用程式分開統計；
+# 整個期間都沒有記到登入帳號的應用程式不列（IIS 記不到 Forms 的帳號時，看起來都像沒登入），掃完才決定
+$MaxAnonPerApp = 1000; $MaxAnonHits = 5000
+$AnonStat = @{}
+$script:AnonUnmapped = 0; $script:AnonTruncated = 0; $script:AnonMethodUnsure = 0
+$DynExtRx = [regex]::new('\.(aspx|ashx|asmx|svc|cshtml|vbhtml|xamlx|rem|soap)(/|$)', 'IgnoreCase')
+$StaticTailRx = [regex]::new('\.[a-z0-9]{1,8}$', 'IgnoreCase')
+# 路徑的等價寫法（Microsoft 沒公布攻擊用哪一種；這些是資安廠商列的找法）：換成一般寫法來比對，並記下用了哪些。
+# IIS log 記的是解碼後的路徑，空白記成 +：比對前換回空白（路徑裡本來就有 + 的，會被當成空白）
+function Get-NormStem([string]$Stem) {
+    $marks = New-Object System.Collections.Generic.List[string]
+    $s = ([string]$Stem).Replace('+', ' ')
+    if ($s.Contains('\')) { $marks.Add('反斜線'); $s = $s.Replace('\', '/') }
+    if ($s -match '(?i)::\$data') { $marks.Add('::$DATA'); $s = [regex]::Replace($s, '(?i)::\$data', '') }
+    if ($s.Contains('//')) { $marks.Add('連續斜線'); $s = [regex]::Replace($s, '/{2,}', '/') }
+    if ($s.Contains('%')) { $marks.Add('解碼後還有 %（重複編碼）') }
+    if ($s.Contains(';')) { $marks.Add('分號') }
+    $segs = $s.Split('/')
+    $trail = $false; $short = $false
+    for ($i = 0; $i -lt $segs.Length; $i++) {
+        # 每一段結尾的點、空白：Windows 開檔時會忽略
+        $t = $segs[$i].TrimEnd('.', ' ')
+        if ($t -ne $segs[$i]) { $trail = $true; $segs[$i] = $t }
+        if ($segs[$i] -match '~\d') { $short = $true }
+    }
+    if ($trail) { $marks.Add('結尾的點或空白') }
+    if ($short) { $marks.Add('8.3 短檔名（~1）') }
+    $p = ($segs -join '/').ToLowerInvariant()
+    return [pscustomobject]@{ Path = $p.Trim('/'); IsDir = ($p.EndsWith('/') -or $p -eq ''); Marks = @($marks) }
+}
+# 目錄請求實際由哪個預設文件回應（照應用程式的預設文件清單，看磁碟上有沒有這個檔）：回傳 Dynamic（是不是 .aspx）與 Url
+# （判斷存取規則、登入頁用的網址：IIS 會把請求轉給那個預設文件）。預設文件停用、找不到、
+# 或路徑上有連結（網站目錄裡的連結不跟著走）：當作動態，用目錄本身判斷
+function Get-DirTarget($Ctx, [string]$Url) {
+    if ($Ctx.DirCache.ContainsKey($Url)) { return $Ctx.DirCache[$Url] }
+    $res = [pscustomobject]@{ Dynamic = $true; Url = $Url }
+    $app = Find-App $Ctx $Url
+    $files = $IisDefaultDocs; $enabled = $true
+    if ($app -and $app.DefDoc) { $files = $app.DefDoc.Files.ToArray(); $enabled = $app.DefDoc.Enabled }
+    $m = $null
+    foreach ($x in $Ctx.Maps) { if (Test-UrlUnder $Url $x.Url) { $m = $x; break } }
+    if ($enabled -and $m -and $m.Physical) {
+        $dir = $m.Physical; $ok = $true
+        if ($Url.Length -gt $m.Url.Length) {
+            foreach ($part in $Url.Substring($m.Url.Length).Trim('/').Split('/')) {
+                $dir = Join-Path $dir $part
+                if ((Get-PathState $dir) -ne 'dir') { $ok = $false; break }
+            }
+        }
+        if ($ok) {
+            foreach ($d in $files) {
+                $s = Get-PathState (Join-Path $dir $d)
+                if ($s -eq 'error') { break }
+                if ($s -ne 'absent') { $res = [pscustomobject]@{ Dynamic = ($d -like '*.aspx'); Url = (Join-Url $Url $d) }; break }
+            }
+        }
+    }
+    if ($Ctx.DirCache.Count -lt 5000) { $Ctx.DirCache[$Url] = $res }
+    return $res
+}
+# 會進 ASP.NET、受 web.config 的 authorization 管的請求（目錄請求另外看預設文件）：路徑裡有動態頁面
+# （後面可以接 /…，例如 a.aspx/x.css 執行的是 a.aspx）、沒有副檔名的路由。.axd、靜態檔不算；帶點的路由（例如 /releases/1.2）看不出來
+function Test-DynamicPath([string]$Url) {
+    if ($DynExtRx.IsMatch($Url)) { return $true }
+    $last = $Url.Substring($Url.LastIndexOf('/') + 1)
+    return ($last -notmatch '\.')
+}
+# 沒登入卻拿到 200 的這個請求，是不是「要登入的頁面」：不是就回傳 $null，是就回傳判斷的細節（含依據的設定）
+function Get-AnonVerdict($Ctx, [string]$Stem, [string]$Method) {
+    $n = Get-NormStem $Stem
+    $url = $n.Path
+    $app = Find-App $Ctx $url
+    if (-not $app -or -not $app.Forms) { return $null }
+    $target = $url
+    if ($n.IsDir) {
+        $t = Get-DirTarget $Ctx $url
+        if (-not $t.Dynamic) { return $null }
+        $target = $t.Url
+    } elseif (-not (Test-DynamicPath $url)) { return $null }
+    # 登入頁：實際回應的頁面，或請求的路徑本身（例如登入頁設成 ~/）
+    $rel = $target; $relReq = $url
+    if ($app.AppUrl) {
+        $rel = $target.Substring([Math]::Min($target.Length, $app.AppUrl.Length)).Trim('/')
+        $relReq = $url.Substring([Math]::Min($url.Length, $app.AppUrl.Length)).Trim('/')
+    }
+    if ($null -ne $app.LoginRel -and ($rel -eq $app.LoginRel -or $relReq -eq $app.LoginRel)) { return $null }
+    $d = Get-AnonAccess $Ctx $target $app $Method
+    if ($d.Decision -ne 'deny') { return $null }
+    return [pscustomobject]@{ App = $app; Url = $target; Marks = $n.Marks; Level = $d.Level }
+}
+function Get-AnonStat($App) {
+    $k = $App.SiteKey + '|' + $App.AppUrl
+    $s = $AnonStat[$k]
+    if ($null -eq $s) {
+        $s = [pscustomobject]@{ App = $App; Ok200 = 0; WithUser = 0; Hits = 0; Marked = 0; Ips = @{}; Rows = (New-Object System.Collections.Generic.List[object]); Dropped = 0 }
+        $AnonStat[$k] = $s
+    }
+    return $s
+}
+function Test-AnonLine([string]$Line, $Idx, [string]$DirSite, [string]$File, [int]$LineNo) {
+    $p = $Line.Split(' ')
+    if ((Get-Field $p $Idx 'sc-status') -ne '200') { return }
+    # 欄位比標頭少（例如正在寫的最後一行）：缺的欄位會被當成空的，帳號看起來像沒登入，不算
+    if ($p.Length -lt $Idx.Count) { $script:AnonTruncated++; return }
+    $d = Get-Field $p $Idx 'date'; $tm = Get-Field $p $Idx 'time'
+    if (Test-BeforeSince $d $tm) { return }
+    $site = $DirSite
+    if (-not $site) {
+        # 集中記錄：s-sitename 是 W3SVC<編號>（預設），或站台名稱（空白可能記成 +）
+        $sn = (Get-Field $p $Idx 's-sitename').ToLowerInvariant()
+        if ($sn -match '^w3svc\d+$') { $site = $SiteIdMap[$sn] }
+        else {
+            $site = $SiteNameMap[$sn]
+            if (-not $site) { $site = $SiteNameMap[$sn.Replace('+', ' ')] }
+        }
+        if (-not $site) { $script:AnonUnmapped++; return }
+    }
+    $ctx = $AnonSites[$site]
+    if (-not $ctx) { return }
+    $stem = Get-Field $p $Idx 'cs-uri-stem'
+    $low = $stem.ToLowerInvariant()
+    # 有沒有等價寫法的特徵；找應用程式時，有特徵的先換成一般寫法（帳號的統計與命中用同一個應用程式）
+    $clean = ($low.IndexOfAny([char[]]':~\;%') -lt 0 -and $low.IndexOf('//') -lt 0 -and $low -notmatch '[. +](/|$)')
+    if ($clean) { $canon = $low.Replace('+', ' ').Trim('/') } else { $canon = (Get-NormStem $stem).Path }
+    $app = Find-App $ctx $canon
+    if (-not $app -or -not $app.Exposed) { return }
+    $st = Get-AnonStat $app
+    $st.Ok200++
+    $user = Get-Field $p $Idx 'cs-username'
+    if ($user -and $user -ne '-') { $st.WithUser++; return }
+    # 明顯是靜態檔、又沒有等價寫法的特徵：不必細算
+    if ($clean -and -not $DynExtRx.IsMatch($low) -and $StaticTailRx.IsMatch($low)) { return }
+    # 沒有 cs-method：GET、POST、其他方法的結果都一樣才判斷；不一樣的不列，寫進缺口
+    $method = (Get-Field $p $Idx 'cs-method').ToUpperInvariant()
+    $tryMethods = @($method)
+    if (-not $method) { $tryMethods = @('GET', 'POST', 'OTHER') }
+    $v = $null; $miss = $false
+    foreach ($mm in $tryMethods) {
+        $ck = $mm + ' ' + $low
+        $vv = $ctx.Cache[$ck]
+        if ($null -eq $vv) {
+            $vv = Get-AnonVerdict $ctx $stem $mm
+            if ($null -eq $vv) { $vv = $false }
+            if ($ctx.Cache.Count -ge 20000) { $ctx.Cache.Clear() }
+            $ctx.Cache[$ck] = $vv
+        }
+        if ($vv -is [bool]) { $miss = $true } elseif (-not $v) { $v = $vv }
+    }
+    if (-not $v) { return }
+    if ($miss) { $script:AnonMethodUnsure++; return }
+    $st.Hits++
+    if ($v.Marks.Count -gt 0) { $st.Marked++ }
+    $cip = Get-Field $p $Idx 'c-ip'
+    Update-IpStat $st.Ips $cip '黃' (('{0} {1}' -f $d, $tm).Trim()) '200'
+    if ($st.Rows.Count -ge $MaxAnonPerApp) { $st.Dropped++; return }
+    $query = Get-Field $p $Idx 'cs-uri-query'
+    if ($query -eq '-') { $query = '' }
+    $xff = ''
+    foreach ($k in @($Idx.Keys)) { if ($k -match 'x-forwarded-for') { $xff = Get-Field $p $Idx $k; break } }
+    $rule = '沒登入卻打開了要登入的頁面（200，CVE-2026-105519 的可能跡象）'
+    if ($v.Marks.Count -gt 0) { $rule += '；路徑有等價寫法：' + ($v.Marks -join '、') }
+    if ($v.Url -ne $canon) { $rule += '；實際回應的頁面：/' + $v.Url }
+    if ($v.Level) {
+        $basis = $v.Level.Where
+        if ($v.Level.Time) { $basis += '，' + (Format-Time $v.Level.Time) + ' 修改' }
+        $rule += '；依據（執行當下的設定）：' + $basis
+    }
+    # 欄位和其他命中一樣（同一個 CSV）
+    $st.Rows.Add([pscustomobject]@{
+        Level = '黃'; Rules = $rule
+        date = $d; time = $tm; 's-sitename' = (Get-Field $p $Idx 's-sitename')
+        'c-ip' = $cip; 'x-forwarded-for' = (Format-Cell $xff 200); 'cs-method' = (Format-Cell (Get-Field $p $Idx 'cs-method') 20)
+        'cs-uri-stem' = (Format-Cell $stem 1000 -Secret); 'cs-uri-query' = (Format-Cell $query 400 -Secret); StemLength = $stem.Length
+        'sc-status' = '200'; 'sc-substatus' = (Get-Field $p $Idx 'sc-substatus'); 'sc-bytes' = (Get-Field $p $Idx 'sc-bytes')
+        'cs(User-Agent)' = (Format-Cell (Get-Field $p $Idx 'cs(User-Agent)') 200 -Secret)
+        LogFile = $File; Line = $LineNo
+    })
+}
+
 function Invoke-W3CScan([string]$Dir) {
     if (-not (Test-Path -LiteralPath $Dir)) { Add-Coverage "IIS log：資料夾不存在 $Dir"; return }
+    # 這個資料夾是哪個站台的 log（W3SVC<編號>）；集中記錄、另外指定的資料夾用每一行的 s-sitename
+    $dirSite = ''
+    $leaf = Split-Path $Dir -Leaf
+    if ($leaf -match '^W3SVC\d+$') { $dirSite = $leaf.ToUpperInvariant() }
     $enumErr = $null
     $all = @(Get-ChildItem -LiteralPath $Dir -Filter '*.log' -File -ErrorAction SilentlyContinue -ErrorVariable enumErr)
     foreach ($er in @($enumErr)) { if ($er) { $W3CProblems.Add(('{0}：列不出檔案（{1}）' -f $Dir, (Limit-Text $er.Exception.Message 80))) } }
@@ -1328,7 +2135,7 @@ function Invoke-W3CScan([string]$Dir) {
     foreach ($f in $files) {
         Write-Host ('   ' + $f.FullName)
         $idx = @{}; $xffName = ''; $stemIdx = -1; $dateIdx = -1; $sr = $null; $lastLine = ''; $lastIdx = @{}; $fileLastDate = ''
-        $noHeader = 0; $noStem = $false; $noTime = $false; $noDate = $false
+        $noHeader = 0; $noStem = $false; $noTime = $false; $noDate = $false; $anonOn = $false; $noUserField = $false; $noSiteField = $false; $noMethodField = $false
         try {
             $fs = Open-SharedStream $f.FullName
             $sr = New-Object System.IO.StreamReader($fs, $W3CEncoding, $true)
@@ -1350,6 +2157,12 @@ function Invoke-W3CScan([string]$Dir) {
                         if ($stemIdx -lt 0) { $noStem = $true }
                         if (-not $idx.ContainsKey('time')) { $noTime = $true }
                         if ($dateIdx -lt 0) { $noDate = $true }
+                        # CVE-2026-105519：這個站台（集中記錄時看 s-sitename）有符合前提的應用程式才檢查；沒有 sc-status、cs-username 就無法檢查
+                        $anonOn = ($AnonSites.Count -gt 0 -and $stemIdx -ge 0 -and
+                            (($dirSite -and $AnonSites.ContainsKey($dirSite)) -or (-not $dirSite -and $idx.ContainsKey('s-sitename'))))
+                        if ($anonOn -and -not ($idx.ContainsKey('cs-username') -and $idx.ContainsKey('sc-status'))) { $anonOn = $false; $noUserField = $true }
+                        if ($AnonSites.Count -gt 0 -and -not $dirSite -and -not $idx.ContainsKey('s-sitename')) { $noSiteField = $true }
+                        if ($anonOn -and -not $idx.ContainsKey('cs-method')) { $noMethodField = $true }
                     }
                     continue
                 }
@@ -1362,6 +2175,8 @@ function Invoke-W3CScan([string]$Dir) {
                 elseif ($dateIdx -gt 0) { $dp = $line.Split(' '); if ($dateIdx -lt $dp.Length) { $dv = $dp[$dateIdx] } }
                 if ($dv) { if (-not $firstDate) { $firstDate = $dv }; $fileLastDate = $dv }
                 $lastLine = $line; $lastIdx = $idx
+                # CVE-2026-105519：回應 200 的才細查（先用字串便宜地篩）
+                if ($anonOn -and ($line.StartsWith('200 ') -or $line.IndexOf(' 200') -ge 0)) { Test-AnonLine $line $idx $dirSite $f.FullName $ln }
                 # 先用便宜的條件篩：整行符合預先過濾，或路徑很長、路徑裡有 ?，才細查
                 # （整行很短、哪裡都沒有 ?、也不符合預先過濾的，不必拆欄位）
                 if ($line.Length -lt 250 -and $line.IndexOf('?') -lt 0 -and -not $RxPre.IsMatch($line)) { continue }
@@ -1419,6 +2234,9 @@ function Invoke-W3CScan([string]$Dir) {
         if ($noStem) { $W3CProblems.Add(('{0}：有一段欄位標頭沒有 cs-uri-stem，那段的網址規則沒有檢查' -f $f.FullName)) }
         if ($noTime) { $W3CProblems.Add(('{0}：有一段欄位標頭沒有 time，那段只用日期比對檢查起點（當天的都收）' -f $f.FullName)) }
         if ($noDate) { $W3CProblems.Add(('{0}：有一段欄位標頭沒有 date，那段無法用檢查起點篩選（全部列入），日期範圍也不完整' -f $f.FullName)) }
+        if ($noUserField) { $W3CProblems.Add(('{0}：有一段欄位標頭沒有 cs-username 或 sc-status，那段無法檢查「沒登入卻打開要登入的頁面」（CVE-2026-105519）' -f $f.FullName)) }
+        if ($noSiteField) { $W3CProblems.Add(('{0}：有一段欄位標頭沒有 s-sitename，分不出是哪個站台，那段無法檢查「沒登入卻打開要登入的頁面」（CVE-2026-105519）' -f $f.FullName)) }
+        if ($noMethodField) { Add-Coverage ('{0}：有一段欄位標頭沒有 cs-method：「沒登入卻打開要登入的頁面」一律當成 GET 判斷（只限某些 HTTP 方法的規則可能判錯）' -f $f.FullName) }
         if ($fileLastDate) { $lastDate = $fileLastDate }
         # 證據只複製有期間內紀錄的檔：最新的檔一律讀，但很久沒用的站台，最新的檔可能是幾年前的
         $inRange = $false
@@ -1445,13 +2263,76 @@ if ($script:W3CRed -gt 0) {
 if ($script:W3CYellow -gt 0) {
     Add-Finding '黃' 'IIS log' ("{0} 筆請求有可疑特徵（只符合較弱的規則，弱點掃描器也會這樣）；主要來源 {1}" -f $script:W3CYellow, (Get-TopIps $script:W3CStats 'Yellow')) '03_IIS_log命中.csv'
 }
-[void](Export-Rows ($W3CHits | Sort-Object date, time) '03_IIS_log命中.csv')
-$byIp = @($script:W3CStats.GetEnumerator() | ForEach-Object {
-    [pscustomobject]@{
-        'c-ip' = $_.Key; Red = $_.Value.Red; Yellow = $_.Value.Yellow; First = $_.Value.First; Last = $_.Value.Last
-        Statuses = (@($_.Value.Statuses | Sort-Object) -join ',')
+# CVE-2026-105519：沒登入卻打開了要登入的頁面。每個應用程式分開看：整個期間都沒有記到登入帳號的
+# （IIS 記不到 Forms 的帳號時，看起來都像沒登入）分不出來，不列
+function Add-IpStats([hashtable]$Into, [hashtable]$From) {
+    foreach ($k in @($From.Keys)) {
+        $s = $From[$k]; $t = $Into[$k]
+        if ($null -eq $t) {
+            $Into[$k] = [pscustomobject]@{ Red = $s.Red; Yellow = $s.Yellow; First = $s.First; Last = $s.Last; Statuses = (New-Object 'System.Collections.Generic.HashSet[string]' (,[string[]]@($s.Statuses))) }
+            continue
+        }
+        $t.Red += $s.Red; $t.Yellow += $s.Yellow
+        if ($s.First -and $s.First -lt $t.First) { $t.First = $s.First }
+        if ($s.Last -and $s.Last -gt $t.Last) { $t.Last = $s.Last }
+        foreach ($x in $s.Statuses) { [void]$t.Statuses.Add($x) }
     }
-} | Sort-Object Red, Yellow -Descending)
+}
+$anonTotal = 0; $anonMarked = 0; $anonIps = @{}; $anonKept = 0; $anonDropped = 0
+# 符合前提的應用程式，加上命中被算到的其他應用程式
+$anonApps = New-Object System.Collections.Generic.List[object]
+$anonSeen = @{}
+foreach ($a in $ExposedApps) { if ($AnonSites.ContainsKey($a.SiteKey)) { $anonApps.Add($a); $anonSeen[$a.SiteKey + '|' + $a.AppUrl] = $true } }
+foreach ($as in @($AnonStat.Values)) {
+    $k = $as.App.SiteKey + '|' + $as.App.AppUrl
+    if ($as.Hits -gt 0 -and -not $anonSeen.ContainsKey($k)) { $anonApps.Add($as.App); $anonSeen[$k] = $true }
+}
+foreach ($a in $anonApps) {
+    $name = $a.Site
+    if ($a.AppUrl) { $name = $a.Site + '/' + $a.AppUrl }
+    $st = $AnonStat[$a.SiteKey + '|' + $a.AppUrl]
+    if (-not $st -or ($st.Ok200 -eq 0 -and $st.Hits -eq 0)) { Add-Coverage ('沒登入卻打開要登入的頁面（CVE-2026-105519）：{0} 期間內沒有對到這個應用程式、回應 200 的紀錄' -f $name); continue }
+    if ($st.WithUser -eq 0) {
+        Add-Coverage ('沒登入卻打開要登入的頁面（CVE-2026-105519）：{0} 的 IIS log 沒有記到任何登入帳號（cs-username；集區用傳統管線時記不到 Forms 的帳號），分不出有沒有登入，沒有判斷（回應 200 的有 {1:N0} 筆）' -f $name, $st.Ok200)
+        continue
+    }
+    Add-Coverage ('沒登入卻打開要登入的頁面（CVE-2026-105519）：{0} 回應 200 的 {1:N0} 筆裡 {2:N0} 筆有登入帳號；沒登入卻打開要登入的頁面 {3:N0} 筆' -f $name, $st.Ok200, $st.WithUser, $st.Hits)
+    if ($st.Hits -eq 0) { continue }
+    $anonTotal += $st.Hits; $anonMarked += $st.Marked; $anonDropped += $st.Dropped
+    Add-IpStats $anonIps $st.Ips
+    foreach ($r in $st.Rows) {
+        if ($anonKept -ge $MaxAnonHits) { $anonDropped++; continue }
+        $anonKept++; $W3CHits.Add($r)
+    }
+}
+if ($script:AnonUnmapped -gt 0) { Add-Coverage ('沒登入卻打開要登入的頁面（CVE-2026-105519）：集中記錄的 IIS log 有 {0:N0} 筆回應 200 的紀錄，s-sitename 對不到這台的站台（或有同名的站台），沒有判斷' -f $script:AnonUnmapped) }
+if ($script:AnonTruncated -gt 0) { Add-Coverage ('沒登入卻打開要登入的頁面（CVE-2026-105519）：{0:N0} 筆回應 200 的紀錄欄位比標頭少（例如寫到一半），沒有判斷' -f $script:AnonTruncated) }
+if ($script:AnonMethodUnsure -gt 0) { Add-Coverage ('沒登入卻打開要登入的頁面（CVE-2026-105519）：{0:N0} 筆沒有記錄 HTTP 方法，而且結果依方法而定，沒有列出' -f $script:AnonMethodUnsure) }
+if ($anonDropped -gt 0) { Add-Coverage ('沒登入卻打開要登入的頁面：明細每個應用程式最多 {0:N0} 筆、全部最多 {1:N0} 筆，另有 {2:N0} 筆沒列出；筆數與依來源 IP 的統計是全部的' -f $MaxAnonPerApp, $MaxAnonHits, $anonDropped) }
+if ($anonTotal -gt 0) {
+    $t = '{0} 筆沒登入卻打開了要登入的頁面（回應 200），CVE-2026-105519 的可能跡象' -f $anonTotal
+    if ($anonMarked -gt 0) { $t += '，其中 {0} 筆路徑有等價寫法（結尾的點或空白、::$DATA、短檔名之類）' -f $anonMarked }
+    $t += '；主要來源 {0}。正常情況沒登入會被轉到登入頁（302）。判斷用的是執行當下的設定：請對照明細的「依據」與佈署紀錄，確認這些頁面當時有沒有另外放行（程式或其他設定），沒有就交給資安窗口' -f (Get-TopIps $anonIps 'Yellow')
+    Add-Finding '黃' 'IIS log' $t '03_IIS_log命中.csv'
+}
+[void](Export-Rows ($W3CHits | Sort-Object date, time) '03_IIS_log命中.csv')
+# 依來源 IP：原本規則的紅、黃，加上「沒登入卻打開要登入的頁面」（Anon200）
+$ipRows = @(foreach ($ip in @(@($script:W3CStats.Keys) + @($anonIps.Keys) | Select-Object -Unique)) {
+    $ws = $script:W3CStats[$ip]; $a2 = $anonIps[$ip]
+    $first = ''; $last = ''
+    $sts = New-Object 'System.Collections.Generic.HashSet[string]'
+    foreach ($x in @($ws, $a2)) {
+        if ($null -eq $x) { continue }
+        if ($x.First -and (-not $first -or $x.First -lt $first)) { $first = $x.First }
+        if ($x.Last -and $x.Last -gt $last) { $last = $x.Last }
+        foreach ($y in $x.Statuses) { [void]$sts.Add($y) }
+    }
+    $rc = 0; $yc = 0; $ac = 0
+    if ($ws) { $rc = $ws.Red; $yc = $ws.Yellow }
+    if ($a2) { $ac = $a2.Yellow }
+    [pscustomobject]@{ 'c-ip' = $ip; Red = $rc; Yellow = $yc; Anon200 = $ac; First = $first; Last = $last; Statuses = (@($sts | Sort-Object) -join ',') }
+})
+$byIp = @($ipRows | Sort-Object Red, Yellow, Anon200 -Descending)
 [void](Export-Rows $byIp '03_IIS_log命中_依來源IP.csv')
 
 # =====================================================================
@@ -2548,7 +3429,7 @@ $yel = @($Findings | Where-Object { $_.Level -eq '黃' })
 $pat = @($Findings | Where-Object { $_.Level -eq '修補' })
 function Format-Finding($x) { if ($x.Where) { '[{0}] {1}  → {2}' -f $x.Area, $x.Text, $x.Where } else { '[{0}] {1}' -f $x.Area, $x.Text } }
 $out = New-Object System.Collections.Generic.List[string]
-$out.Add("NemesIIS（CVE-2026-142748）入侵跡象檢查  版本 $ScriptVersion")
+$out.Add("NemesIIS（CVE-2026-142748）與 CVE-2026-105519 檢查  版本 $ScriptVersion")
 $out.Add(("主機：{0}    執行時間：{1}～{2}    檢查起點：{3}" -f $Computer, $RunStart.ToString('yyyy-MM-dd HH:mm', $Inv), (Get-Date).ToString('HH:mm', $Inv), $Since.ToString('yyyy-MM-dd', $Inv)))
 $who = '系統管理員'
 if (-not $isAdmin) { $who = '一般使用者（結果不完整，僅供測試）' }
@@ -2563,15 +3444,34 @@ if ($pat.Count -gt 0) {
 } elseif ($PatchUnknown.Count -gt 0) {
     $out.Add('修補：無法完全確認（細節見 01_修補狀態.txt）')
     foreach ($u in $PatchUnknown) { $out.Add('  - ' + $u) }
-    $out.Add('  → 對照 MSRC 的 CVE-2026-142748 頁面確認；確認不了就當作沒補好：修補並重開機。')
+    $out.Add('  → 對照 MSRC 的 CVE-2026-142748、CVE-2026-105519 頁面確認；確認不了就當作沒補好：修補並重開機。')
 } else {
-    $t = '修補：已確認（System.Web.dll 都不低於修好的版本、沒有等待重開機'
+    $t = '修補：已確認（System.Web.dll 都不低於修好的版本、作業系統 build 不低於 CVE-2026-105519 修好的版本、沒有等待重開機'
     if ($w3.Count -gt 0) { $t += '、執行中的 w3wp 都是更新後才啟動' }
     $t += '；細節見 01_修補狀態.txt）'
     $out.Add($t)
     if ($NoRebootSinceInstall) { $out.Add('  （裝好更新之後還沒重開機：已用 w3wp 的啟動時間確認；保險起見請排重開機）') }
 }
-if (-not $HasIis) { $out.Add('  （這台沒有 IIS：NemesIIS 打不進來，修補狀態僅供參考）') }
+if (-not $HasIis) { $out.Add('  （這台沒有 IIS：NemesIIS、CVE-2026-105519 都打不進來，修補狀態僅供參考）') }
+# CVE-2026-105519 的前提：讓人知道這台有哪些應用程式在範圍內
+if ($HasIis) {
+    # 看的是設定，不是修補：修補之後清單照樣列出
+    $pre = 'CVE-2026-105519 的前提（Forms 驗證＋web.config 擋沒登入的人；看的是設定，修補之後也會列出）'
+    $uncertain = @($ExposedApps | Where-Object { $_.Incomplete }).Count
+    if (-not $iis -or $siteRows.Count -eq 0) {
+        $out.Add(('{0}：讀不到 IIS 的站台設定，無法判斷' -f $pre))
+    } elseif ($ExposedApps.Count -gt 0) {
+        $names = @($ExposedApps | ForEach-Object { if ($_.AppPath -eq '/') { $_.Site } else { $_.Site + $_.AppPath } }) -join '、'
+        $t2 = '{0}：{1} 個應用程式符合：{2}（見 02_Forms驗證.csv）' -f $pre, $ExposedApps.Count, (Limit-Text $names 300)
+        if ($uncertain -gt 0) { $t2 += '；其中 {0} 個的設定沒有讀完整，實際可能不同' -f $uncertain }
+        if ($UnsureApps.Count -gt 0) { $t2 += '；另有 {0} 個應用程式的設定沒有讀完整，無法確認' -f $UnsureApps.Count }
+        $out.Add($t2)
+    } elseif ($UnsureApps.Count -gt 0) {
+        $out.Add(('{0}：沒有確認符合的應用程式，但 {1} 個應用程式的設定沒有讀完整，無法確認（見 02_Forms驗證.csv）' -f $pre, $UnsureApps.Count))
+    } else {
+        $out.Add(('{0}：沒有應用程式符合。仍請修補：只靠程式檢查登入的，Microsoft 沒說一定沒事' -f $pre))
+    }
+}
 $out.Add('')
 $out.Add(("入侵跡象：紅 {0} 項、黃 {1} 項" -f $red.Count, $yel.Count))
 if ($red.Count -gt 0) {
@@ -2597,7 +3497,7 @@ $out.Add('')
 $out.Add('== 輸出檔 ==')
 foreach ($f in @(Get-ChildItem -LiteralPath $OutputDir -File -ErrorAction SilentlyContinue | Sort-Object Name)) { $out.Add('- ' + $f.Name) }
 $out.Add('')
-$out.Add('註：修好版本號來自第三方整理（nemesiis.org），以 MSRC 的 CVE-2026-142748 頁面為準。')
+$out.Add('註：NemesIIS 修好的版本號來自第三方整理（nemesiis.org），以 MSRC 的 CVE-2026-142748 頁面為準；CVE-2026-105519 修好的 build 來自 Microsoft 的 KB 頁面（2026-12-11 核對）。')
 $out.Add('註：這個資料夾可能含內部 IP、帳號名稱與指令內容，請當作機敏資料保管，不要上傳到外部服務。匯出時已遮掉看起來像帳密的值，但遮不到的寫法一定有；evidence 裡的 log 是原始內容，沒有遮。')
 $summaryOk = Write-TextFile $out '00_摘要.txt'
 

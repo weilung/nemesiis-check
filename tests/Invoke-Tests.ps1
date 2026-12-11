@@ -199,6 +199,10 @@ $site = Join-Path $out 'site'
 $code = Invoke-Scanner (Join-Path $out 'run_web.log') @('-AllowNonAdmin', '-OutputDir', (Join-Path $site 'r'))
 Assert-That ($code -eq 3 -and -not (Test-Path -LiteralPath (Join-Path $site 'r'))) "結果資料夾在網站目錄裡：拒絕執行、也沒有建資料夾（結束碼 $code）"
 
+# ---- 7. CVE-2026-105519 的判斷函式（不跑掃描）----
+& $ps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'Test-Functions.ps1') 2>&1 | Out-File -LiteralPath (Join-Path $out 'functions.log') -Encoding utf8 -Width 4096
+Assert-That ($LASTEXITCODE -eq 0) ('CVE-2026-105519 的判斷函式（Test-Functions.ps1）全部通過（明細在 {0}）' -f (Join-Path $out 'functions.log'))
+
 Write-Host ''
 if ($script:fail -eq 0) { Write-Host '全部通過' -ForegroundColor Green; exit 0 }
 Write-Host ("{0} 項失敗；明細看 {1}" -f $script:fail, (Join-Path $out 'run.log')) -ForegroundColor Red
